@@ -18,7 +18,6 @@ readme = "README.md"
 [dependencies]
 
 sprs = "0.11.2"
-sprs-ldl = "0.10.0"
 nalgebra = "0.33.2"
 rayon = { version = "1.10.0", optional = true }
 

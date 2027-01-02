@@ -1,12 +1,8 @@
+use crate::banded::{BandedLdl, BandedSym};
 use crate::cross_validation::every_fifth_element;
 use crate::errors::WhittakerError;
 use crate::{CrossValidationResult, OptimisedSmoothResult, WHITTAKER_X_EPSILON};
-use nalgebra::{DMatrix, DVector};
-
-use sprs::FillInReduction::ReverseCuthillMcKee;
-use sprs::SymmetryCheck::CheckSymmetry;
-use sprs::{CsMat, CsMatView};
-use sprs_ldl::{Ldl, LdlNumeric};
+use nalgebra::DMatrix;
 
 #[cfg(feature = "rayon")]
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -22,11 +18,9 @@ pub struct WhittakerSmoother {
     order: usize,
     data_length: usize,
     x_input: Option<Vec<f64>>,
-    e_mat: CsMat<f64>,
-    d_mat: CsMat<f64>,
-    weights_mat: Option<CsMat<f64>>,
-    to_solve: CsMat<f64>,
-    ldl: LdlNumeric<f64, usize>,
+    weights: Option<Vec<f64>>,
+    dtd: BandedSym,
+    ldl: BandedLdl,
 }
 
 impl WhittakerSmoother {
@@ -53,75 +47,55 @@ impl WhittakerSmoother {
         x_input: Option<&Vec<f64>>,
         weights: Option<&Vec<f64>>,
     ) -> Result<WhittakerSmoother, WhittakerError> {
-        let e_mat: CsMat<f64> = CsMat::eye(data_length);
-
         if data_length < order {
             return Err(WhittakerError::DataTooShort(data_length, order));
         }
 
-        let (d_mat, cloned_vals_x) = match x_input {
+        let cloned_vals_x = match x_input {
             Some(x_vec) => {
                 if data_length != x_vec.len() {
                     return Err(WhittakerError::LengthMismatch(data_length, x_vec.len()));
                 }
                 let mut cloned_x_vals = Vec::with_capacity(data_length);
-                for i in 0..data_length - 1 {
-                    if x_vec[i] >= x_vec[i + 1] {
-                        return Err(WhittakerError::NotMonotonicallyIncreasing(i));
+                if data_length > 0 {
+                    for i in 0..data_length - 1 {
+                        if x_vec[i] >= x_vec[i + 1] {
+                            return Err(WhittakerError::NotMonotonicallyIncreasing(i));
+                        }
+                        if (x_vec[i] - x_vec[i + 1]).abs() < WHITTAKER_X_EPSILON {
+                            return Err(WhittakerError::SampleRateError(i));
+                        }
+                        cloned_x_vals.push(x_vec[i]);
                     }
-                    if (x_vec[i] - x_vec[i + 1]).abs() < WHITTAKER_X_EPSILON {
-                        return Err(WhittakerError::SampleRateError(i));
-                    }
-                    cloned_x_vals.push(x_vec[i]);
+                    cloned_x_vals.push(x_vec[data_length - 1]);
                 }
-                cloned_x_vals.push(x_vec[data_length - 1]);
-
-                (ddmat(x_vec, x_vec.len(), order), Some(cloned_x_vals))
-            }
-            None => (diff_no_ddmat(&e_mat, order), None),
-        };
-
-        let weights_mat: Option<CsMat<f64>> = match weights {
-            Some(weights) => {
-                if data_length != weights.len() {
-                    return Err(WhittakerError::LengthMismatch(data_length, weights.len()));
-                }
-
-                let diags = (0..weights.len() + 1).collect::<Vec<usize>>();
-
-                Some(CsMat::new_csc(
-                    (weights.len(), weights.len()),
-                    diags[..].to_vec(),
-                    diags[..weights.len()].to_vec(),
-                    weights.to_vec(),
-                ))
+                Some(cloned_x_vals)
             }
             None => None,
         };
 
-        let to_solve: CsMat<f64> = match weights_mat.as_ref() {
-            Some(weights) => weights + &(&(&d_mat.transpose_view() * &d_mat) * lambda),
-            None => &e_mat + &(&(&d_mat.transpose_view() * &d_mat) * lambda),
+        let weights_vec = match weights {
+            Some(weights) => {
+                if data_length != weights.len() {
+                    return Err(WhittakerError::LengthMismatch(data_length, weights.len()));
+                }
+                Some(weights.clone())
+            }
+            None => None,
         };
 
-        let ldl = Ldl::new()
-            .fill_in_reduction(sprs::FillInReduction::ReverseCuthillMcKee)
-            .check_symmetry(CheckSymmetry)
-            .check_perm(sprs::CheckPerm)
-            .numeric(to_solve.view())
-            .map_err(|x| WhittakerError::SolverError(x))?;
+        let dtd = BandedSym::from_difference_matrix(data_length, order, cloned_vals_x.as_deref());
+        let ldl = BandedLdl::factor(&dtd, lambda, weights_vec.as_deref())?;
 
-        return Ok(WhittakerSmoother {
+        Ok(WhittakerSmoother {
             lambda,
             order,
             data_length,
             x_input: cloned_vals_x,
-            e_mat,
-            d_mat,
-            weights_mat,
-            to_solve,
+            weights: weights_vec,
+            dtd,
             ldl,
-        });
+        })
     }
 
     /// Retrieve the smoother's current lambda.
@@ -153,17 +127,7 @@ impl WhittakerSmoother {
             ));
         }
 
-        self.data_length = weights.len();
-
-        let diags = (0..weights.len() + 1).collect::<Vec<usize>>();
-
-        self.weights_mat = Some(CsMat::new_csc(
-            (weights.len(), weights.len()),
-            diags[..].to_vec(),
-            diags[..weights.len()].to_vec(),
-            weights.clone(),
-        ));
-
+        self.weights = Some(weights.clone());
         self.update_lambda(self.lambda)?;
         Ok(())
     }
@@ -180,12 +144,8 @@ impl WhittakerSmoother {
         }
 
         self.order = order;
-
-        self.d_mat = match &self.x_input {
-            Some(x) => ddmat(x, x.len(), order),
-            None => diff_no_ddmat(&self.e_mat, order),
-        };
-
+        self.dtd =
+            BandedSym::from_difference_matrix(self.data_length, order, self.x_input.as_deref());
         self.update_lambda(self.lambda)?;
         Ok(())
     }
@@ -198,18 +158,7 @@ impl WhittakerSmoother {
     /// * `lambda`: The smoothing constant of the Whittaker-Eilers smoother.
     pub fn update_lambda(&mut self, lambda: f64) -> Result<(), WhittakerError> {
         self.lambda = lambda;
-
-        self.to_solve = match self.weights_mat.as_ref() {
-            Some(weights) => weights + &(&(&self.d_mat.transpose_view() * &self.d_mat) * lambda),
-            None => &self.e_mat + &(&(&self.d_mat.transpose_view() * &self.d_mat) * lambda),
-        };
-
-        self.ldl = Ldl::new()
-            .fill_in_reduction(ReverseCuthillMcKee)
-            .check_symmetry(CheckSymmetry)
-            .numeric(self.to_solve.view())
-            .map_err(|x| WhittakerError::SolverError(x))?;
-
+        self.ldl = BandedLdl::factor(&self.dtd, lambda, self.weights.as_deref())?;
         Ok(())
     }
 
@@ -231,21 +180,7 @@ impl WhittakerSmoother {
                 y_input.len(),
             ));
         }
-        return if self.weights_mat.is_some() {
-            Ok(self.ldl.solve(
-                self.weights_mat
-                    .as_ref()
-                    .unwrap()
-                    .diag()
-                    .data()
-                    .iter()
-                    .zip(y_input)
-                    .map(|(a, b)| a * b)
-                    .collect::<Vec<f64>>(),
-            ))
-        } else {
-            Ok(self.ldl.solve(y_input))
-        };
+        Ok(self.ldl.solve(y_input, self.weights.as_deref()))
     }
 
     /// Run parallel Whittaker-Eilers smoothing and interpolation for multiple data series
@@ -294,108 +229,78 @@ impl WhittakerSmoother {
         }
 
         let smoothed_series = self.smooth(y_input)?;
-        let smoothed_dvec = DVector::from_vec(smoothed_series.clone());
-        let y_input_dvec = DVector::from_vec(y_input.to_vec());
-        let identity_dvec = DVector::from_element(self.data_length, 1.0);
 
         if self.data_length > 100 {
             let n = 100;
-            let e1: CsMat<f64> = CsMat::eye(n);
-
             let g = (0..n)
                 .map(|x| {
                     ((x as f64) * ((self.data_length - 1) as f64 / (n - 1) as f64)).round() as usize
                 })
-                // .collect::<HashSet<usize>>()
-                // .into_iter()
                 .collect::<Vec<usize>>();
 
-            let d1 = match &self.x_input {
-                Some(x) => ddmat(
-                    &g.iter().map(|index| x[*index]).collect::<Vec<f64>>(),
-                    g.len(),
-                    self.order,
-                ),
-                None => diff_no_ddmat(&e1, self.order),
-            };
+            let x1_vec = self
+                .x_input
+                .as_ref()
+                .map(|x| g.iter().map(|&idx| x[idx]).collect::<Vec<f64>>());
+            let w1_vec = self
+                .weights
+                .as_ref()
+                .map(|w| g.iter().map(|&idx| w[idx]).collect::<Vec<f64>>());
             let lambda1 =
                 self.lambda * (n as f64 / self.data_length as f64).powf(2.0 * self.order as f64);
 
-            let to_inverse = match self.weights_mat.as_ref() {
-                Some(x) => {
-                    let weights_vec = g
-                        .iter()
-                        .map(|index| x.diag().data()[*index])
-                        .collect::<Vec<f64>>();
-
-                    let diags = (0..weights_vec.len() + 1).collect::<Vec<usize>>();
-
-                    let weights_mat = CsMat::new_csc(
-                        (weights_vec.len(), weights_vec.len()),
-                        diags[..].to_vec(),
-                        diags[..weights_vec.len()].to_vec(),
-                        weights_vec.clone(),
-                    );
-
-                    &weights_mat + &(&(&d1.transpose_view() * &d1) * lambda1)
+            let dtd1 = BandedSym::from_difference_matrix(n, self.order, x1_vec.as_deref());
+            let h1 = match BandedLdl::factor(&dtd1, lambda1, w1_vec.as_deref()) {
+                Ok(ldl1) => ldl1.inverse_diagonal(),
+                Err(_) => {
+                    let hat_matrix = dtd1
+                        .to_dense_system(lambda1, w1_vec.as_deref())
+                        .lu()
+                        .solve(&DMatrix::identity(n, n))
+                        .ok_or_else(|| WhittakerError::MatrixNotInvertible)?;
+                    hat_matrix.diagonal().iter().copied().collect()
                 }
-                None => &e1 + &(&(&d1.transpose_view() * &d1) * lambda1),
             };
 
-            let hat_matrix = DMatrix::from_iterator(
-                to_inverse.rows(),
-                to_inverse.cols(),
-                to_inverse.to_dense().into_iter(),
-            )
-            .lu()
-            .solve(&DMatrix::identity(n, n))
-            .ok_or_else(|| WhittakerError::MatrixNotInvertible)?;
-
-            let h1 = hat_matrix.diagonal();
-
-            let mut u = DVector::from_element(self.data_length, 0.0);
-
-            let k = (self.data_length as f64 / 2.0).floor() as usize;
-
-            let k1 = (n as f64 / 2.0).floor() as usize;
-
+            let mut u = vec![0.0; self.data_length];
+            let k = self.data_length / 2;
+            let k1 = n / 2;
             u[k - 1] = 1.0;
 
-            let v = self.ldl.solve(u.data.as_slice()); // Doesn't need weights
-
-            let f = (0..self.data_length)
-                .map(|x| {
-                    ((x as f64) * ((n - 1) as f64 / (self.data_length - 1) as f64)).round() as usize
-                })
-                .collect::<Vec<usize>>();
+            let v = self.ldl.solve(&u, None);
 
             let vk = v[k - 1];
             let h1k1 = h1[k1 - 1];
+            let scale = vk / h1k1;
+            let idx_scale = (n - 1) as f64 / (self.data_length - 1) as f64;
 
-            let h = match self.weights_mat.as_ref() {
-                Some(x) => f
-                    .iter()
-                    .zip(x.diag().data())
-                    .map(|(index, weight)| weight * h1[*index] * vk / h1k1)
-                    .collect::<Vec<f64>>(),
-                None => f
-                    .iter()
-                    .map(|index| h1[*index] * vk / h1k1)
-                    .collect::<Vec<f64>>(),
+            let cve = match self.weights.as_ref() {
+                Some(weights) => {
+                    let mut sum_sq = 0.0;
+                    let mut sum_w = 0.0;
+                    for (i, ((&y, &s), &w)) in y_input
+                        .iter()
+                        .zip(smoothed_series.iter())
+                        .zip(weights.iter())
+                        .enumerate()
+                    {
+                        let idx = ((i as f64) * idx_scale).round() as usize;
+                        let r = (y - s) / (1.0 - w * h1[idx] * scale);
+                        sum_sq += r * r * w;
+                        sum_w += w;
+                    }
+                    (sum_sq / sum_w).sqrt()
+                }
+                None => {
+                    let mut sum_sq = 0.0;
+                    for (i, (&y, &s)) in y_input.iter().zip(smoothed_series.iter()).enumerate() {
+                        let idx = ((i as f64) * idx_scale).round() as usize;
+                        let r = (y - s) / (1.0 - h1[idx] * scale);
+                        sum_sq += r * r;
+                    }
+                    (sum_sq / self.data_length as f64).sqrt()
+                }
             };
-
-            let h = DVector::from_vec(h);
-
-            let r = (y_input_dvec - smoothed_dvec).component_div(&(identity_dvec - h));
-            let weights_vec = self
-                .weights_mat
-                .as_ref()
-                .map(|x| DVector::from_row_slice(x.diag().data()));
-            let cve = match weights_vec.as_ref() {
-                Some(weights) => (r.transpose() * r.component_mul(weights)).sum() / weights.sum(),
-                None => (r.transpose() * r).sum() / self.data_length as f64,
-            }
-            .sqrt();
 
             Ok(CrossValidationResult {
                 lambda: self.get_lambda(),
@@ -403,31 +308,37 @@ impl WhittakerSmoother {
                 cross_validation_error: cve,
             })
         } else {
-            let mut hat_matrix = DMatrix::from_iterator(
-                self.to_solve.rows(),
-                self.to_solve.cols(),
-                self.to_solve.to_dense().into_iter(),
-            )
-            .lu()
-            .solve(&DMatrix::identity(self.data_length, self.data_length))
-            .ok_or_else(|| WhittakerError::MatrixNotInvertible)?;
+            let hat_diag = self.ldl.inverse_diagonal();
 
-            let weights_vec = self
-                .weights_mat
-                .as_ref()
-                .map(|x| DVector::from_row_slice(x.diag().data()));
-
-            if weights_vec.is_some() {
-                hat_matrix *= DMatrix::from_diagonal(weights_vec.as_ref().unwrap());
-            }
-            let r = (y_input_dvec - smoothed_dvec)
-                .component_div(&(identity_dvec - hat_matrix.diagonal())); // TODO! Investigate using I - trace(hat_matrix)/ N. Can lead to less undersmoothing. Way to avoid solver/inverse?
-
-            let cve = match weights_vec.as_ref() {
-                Some(weights) => (r.transpose() * r.component_mul(weights)).sum() / weights.sum(),
-                None => (r.transpose() * r).sum() / self.data_length as f64,
-            }
-            .sqrt();
+            let cve = match self.weights.as_ref() {
+                Some(weights) => {
+                    let mut sum_sq = 0.0;
+                    let mut sum_w = 0.0;
+                    for (((&y, &s), &h_ii), &w) in y_input
+                        .iter()
+                        .zip(smoothed_series.iter())
+                        .zip(hat_diag.iter())
+                        .zip(weights.iter())
+                    {
+                        let r = (y - s) / (1.0 - h_ii * w);
+                        sum_sq += r * r * w;
+                        sum_w += w;
+                    }
+                    (sum_sq / sum_w).sqrt()
+                }
+                None => {
+                    let mut sum_sq = 0.0;
+                    for ((&y, &s), &h_ii) in y_input
+                        .iter()
+                        .zip(smoothed_series.iter())
+                        .zip(hat_diag.iter())
+                    {
+                        let r = (y - s) / (1.0 - h_ii);
+                        sum_sq += r * r;
+                    }
+                    (sum_sq / self.data_length as f64).sqrt()
+                }
+            };
 
             Ok(CrossValidationResult {
                 lambda: self.get_lambda(),
@@ -472,12 +383,9 @@ impl WhittakerSmoother {
 
             let new_length = every_n_y_input.len();
 
-            let every_n_x_input = self.x_input.as_ref().map(|x| every_fifth_element(&x));
+            let every_n_x_input = self.x_input.as_ref().map(|x| every_fifth_element(x));
 
-            let every_n_weight = self
-                .weights_mat
-                .as_ref()
-                .map(|x| every_fifth_element(x.diag().data()));
+            let every_n_weight = self.weights.as_ref().map(|w| every_fifth_element(w));
 
             let new_smoother = WhittakerSmoother::new(
                 1.0,
@@ -527,42 +435,5 @@ impl WhittakerSmoother {
             validation_results,
             optimal_index,
         })
-    }
-}
-
-/// Dividing differencing matrix of order d
-///
-/// # Arguments
-/// * `x`: Sampling positions.
-/// * `size`: Length og the data.
-/// * `d`: order of differences.
-fn ddmat(x: &[f64], size: usize, d: usize) -> CsMat<f64> {
-    if d == 0 {
-        return CsMat::eye(size);
-    } else {
-        let dx: Vec<f64> = x.windows(d + 1).map(|t| 1_f64 / (t[d] - t[0])).collect();
-
-        let ind: Vec<usize> = (0..(size - d) + 1).collect();
-
-        let v = CsMatView::new((size - d, size - d), &ind, &ind[..(size - d)], &dx);
-
-        let d = &v * &diff(&ddmat(x, size, d - 1));
-
-        return d;
-    }
-}
-
-// Finds the difference between adjacent elements of a sparse matrix
-fn diff(e: &CsMat<f64>) -> CsMat<f64> {
-    let e1 = e.slice_outer(0..e.rows() - 1);
-    let e2 = e.slice_outer(1..e.rows());
-    return &e2 - &e1;
-}
-// Dividing difference matrix for equally spaced data.
-fn diff_no_ddmat(e: &CsMat<f64>, d: usize) -> CsMat<f64> {
-    if d == 0 {
-        return e.clone();
-    } else {
-        return diff_no_ddmat(&diff(e), d - 1);
     }
 }
